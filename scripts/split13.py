@@ -1,0 +1,134 @@
+# visible Caprice surfaces -> per-file slots, 4 detail levels, shading taken from the full-detail model
+import bpy,sys,json,math,numpy as np
+from mathutils.bvhtree import BVHTree
+from mathutils import Vector
+a=sys.argv[sys.argv.index('--')+1:];sys.path.insert(0,a[0]);from cull import *
+out,npz=a[1:3];FIT=json.load(open(a[3]))
+Z=np.load(out+'/rawslots.npz');R=load(out);S={}
+def where(k,lo,hi):
+    x=min(abs(lo[0]),abs(hi[0])) if lo[0]*hi[0]>0 else 0
+    if k=='body|paint':
+        if x>.6 and lo[2]>.6: return 'fender|paint'
+        if x>.7 and hi[1]<.35: return 'sill|paint'
+        if x>.72 and lo[2]>-1.4 and hi[2]<-.2 and hi[1]<.95: return 'rdoor|paint'
+    if k=='body|plastic':
+        if lo[2]>1.6: return 'grille|plastic'
+        if x>.5 and lo[2]>-1.6 and hi[2]<-.2: return ('rh' if x>.84 and lo[1]>.74 and hi[1]<.9 else 'pil')+('L' if lo[0]<0 else 'R')+'|plastic'
+    if k in('doorL|plastic','doorR|plastic') and x>.8 and lo[2]>.4: return 'mir'+k[4]+'|plastic'
+    if k in('doorL|plastic','doorR|plastic') and x>.86 and lo[1]>.66 and hi[1]<.8 and hi[2]<.1: return 'hdl'+k[4]+'|plastic'
+    if k=='body|gold': return 'grille|gold' if lo[2]>1.6 else 'body|chrome'
+    if k=='body|chrome':
+        if lo[2]>1.6: return 'grille|chrome'
+        if x>.5 and lo[2]>-1.65 and hi[2]<1.3: return 'chr'+('L' if lo[0]<0 else 'R')+'|chrome'
+        if x>.35 and hi[1]<.3 and hi[2]<-1.7: return 'exh'+('L' if lo[0]<0 else 'R')+'|chrome'
+    return k
+for k,(q,F) in R.items():
+    if len(F)==0: continue
+    c=comps(q,F);u,iv=np.unique(c,return_inverse=True)
+    for i in range(len(u)):
+        f=F[iv==i];p=q[np.unique(f)];w=where(k,p.min(0),p.max(0))
+        if w=='body|paint': # front fenders that touch the door pillar: take the outer skin by position
+            c3=q[f].mean(1);ax=abs(c3[:,0]);fe=(ax>.66)&(c3[:,1]<.925)&((c3[:,2]>.80)|((c3[:,2]>.66)&(c3[:,1]>.80)&(ax>.70)))
+            if fe.any(): S.setdefault('fender|paint',[]).append((k,f[fe]));f=f[~fe]
+        if len(f): S.setdefault(w,[]).append((k,f))
+T={'grille|gold':600,'trunk|gold':900,'body|paint':9500,'body|plastic':2540,'body|chrome':900,'fender|paint':6200,'sill|paint':1300,'rdoor|paint':4500,'rdoor|plastic':1300,'rdoor|chrome':1100,'grille|plastic':6000,'bumperF|chrome':800,'grille|chrome':3600,'bumperF|paint':11000,'bumperF|plastic':3500,'bumperR|paint':8200,'doorL|paint':2600,'doorR|paint':2600,'doorL|plastic':1000,'doorR|plastic':1000,'mirL|plastic':1000,'mirR|plastic':1000,'hood|paint':4300,'trunk|paint':5400,'trunk|chrome':4500,'headglassL|glass':600,'headglassR|glass':600,'headL|lamp':2400,'headR|lamp':2600}
+import os
+TH=math.cos(math.radians(float(os.environ.get('TH','30'))));TOL=float(os.environ.get('TOL','.97'));VG=float(os.environ.get('VG','0'));OL=os.environ.get('SLOTSET','').split(',') if os.environ.get('SLOTSET') else None
+def blend(t,n,p):
+    # shading direction interpolated across the original triangle
+    a,b,c=t[1]-t[0],t[2]-t[0],p-t[0];d0,d1,d2,d3,d4=a@a,a@b,b@b,c@a,c@b;e=d0*d2-d1*d1
+    if abs(e)<1e-20: return n[0]
+    v=(d2*d3-d1*d4)/e;w=(d0*d4-d1*d3)/e;r=np.clip([1-v-w,v,w],0,1)@n;return r/max(np.linalg.norm(r),1e-9)
+def mesh(q,F):
+    me=bpy.data.meshes.new('m');me.from_pydata(q.tolist(),[],F[:,::-1].tolist());me.polygons.foreach_set('use_smooth',np.ones(len(me.polygons),bool));return me
+def corners(m2,ang):
+    m2.set_sharp_from_angle(angle=math.radians(ang));m2.polygons.foreach_set('use_smooth',np.ones(len(m2.polygons),bool));m2.update();m2.calc_loop_triangles()
+    v=np.zeros(len(m2.vertices)*3);m2.vertices.foreach_get('co',v);nt=len(m2.loop_triangles);tl=np.zeros(nt*3,int);tv=np.zeros(nt*3,int);m2.loop_triangles.foreach_get('loops',tl);m2.loop_triangles.foreach_get('vertices',tv);cn=np.zeros(len(m2.loops)*3);m2.corner_normals.foreach_get('vector',cn)
+    return v.reshape(-1,3),tv,cn.reshape(-1,3)[tl]
+T.update({'rhL|plastic':700,'rhR|plastic':700,'pilL|plastic':1100,'pilR|plastic':1100,'chrL|chrome':1500,'chrR|chrome':1500,'exhL|chrome':900,'exhR|chrome':900,'hdlL|plastic':520,'hdlR|plastic':520})
+ANG=float(os.environ.get('ANG','6'));ES=float(os.environ.get('ES','.7'));IN=float(os.environ.get('IN','.6'))
+D={};tot=[0]*4;src={}
+_o=Z['occ'];OCC=BVHTree.FromPolygons(_o.reshape(-1,3).tolist(),np.arange(len(_o)*3).reshape(-1,3).tolist())
+_i=np.arange(24)+.5;_p=np.arccos(np.sqrt(1-_i/24));_t=np.pi*(1+5**.5)*_i;HD=np.column_stack([np.cos(_t)*np.sin(_p),np.sin(_t)*np.sin(_p),np.cos(_p)])
+_g=[_o]+[R[k][0][R[k][1]] for k in R if k.endswith('glass')];_g=np.concatenate(_g);FULL=BVHTree.FromPolygons(_g.reshape(-1,3).tolist(),np.arange(len(_g)*3).reshape(-1,3).tolist())
+def openness(P):
+    # share of directions from which a face can be seen from outside, windows counted as solid
+    f=np.cross(P[:,1]-P[:,0],P[:,2]-P[:,0]);f/=np.maximum(np.linalg.norm(f,axis=1,keepdims=True),1e-12);c=P.mean(1);r=np.zeros(len(P))
+    for i in range(len(P)):
+        for z in(f[i],-f[i]):
+            a=np.cross(z,[1,0,0] if abs(z[0])<.8 else [0,1,0]);a/=np.linalg.norm(a);W=HD[::2]@np.array([a,np.cross(z,a),z]);o=Vector(c[i]+z*.0007);r[i]=max(r[i],sum(w[1]>-.35 and FULL.ray_cast(o,Vector(w),7)[0] is None for w in W)/12)
+    return r
+def gap(P,N):
+    # faces that look into a narrow gap between panels: most directions blocked within 4 cm
+    r=np.zeros(len(P),bool);c=P.mean(1);n=N.mean(1);n/=np.maximum(np.linalg.norm(n,axis=1,keepdims=True),1e-9)
+    f=np.cross(P[:,1]-P[:,0],P[:,2]-P[:,0]);f/=np.maximum(np.linalg.norm(f,axis=1,keepdims=True),1e-12);f*=np.where((f*n).sum(1)<0,-1,1)[:,None]
+    for i in range(len(P)):
+        z=f[i];a=np.cross(z,[1,0,0] if abs(z[0])<.8 else [0,1,0]);a/=np.linalg.norm(a);W=HD@np.array([a,np.cross(z,a),z]);o=Vector(c[i]+z*.0007);r[i]=sum(OCC.ray_cast(o,Vector(w),.04)[0] is not None for w in W)>=13
+    return r
+SH=os.environ.get('SHARD')
+if SH:
+    i_,n_=map(int,SH.split('/'));ld=[0]*n_;own_={}
+    for s in sorted(S,key=lambda s:(-min(T.get(s,1e9)*FIT.get(s,1),sum(len(f) for _,f in S[s])),s)): j=ld.index(min(ld));own_[s]=j;ld[j]+=300+min(T.get(s,1e9)*FIT.get(s,1),sum(len(f) for _,f in S[s]))
+    npz=npz.replace('.npz',f'.part{i_}.npz')
+for s,L in sorted(S.items()):
+    if OL and s not in OL: continue
+    if SH and own_[s]!=i_: continue
+    qs=[R[k][0] for k,_ in L];of=np.cumsum([0]+[len(x) for x in qs]);q=np.concatenate(qs);F=np.concatenate([f+of[i] for i,(_,f) in enumerate(L)]);u,iv=np.unique(F,return_inverse=True);q2,F2=q[u],iv.reshape(-1,3)
+    n0=len(F2);paint=s.endswith('paint');row=[];NV=[];parts=[F2]
+    part_=paint or s.split('|')[1]=='glass' or s in('doorL|plastic','doorR|plastic','pilL|plastic','pilR|plastic')
+    if part_:
+        # smooth skin and the small rounded/folded edges are handled apart, so neither shades the other
+        _,wl=np.unique(np.round(q2*1e5).astype(int),axis=0,return_inverse=True);W=wl.reshape(-1)[F2];fn=np.cross(q2[F2[:,1]]-q2[F2[:,0]],q2[F2[:,2]]-q2[F2[:,0]]);ar=np.linalg.norm(fn,axis=1);fn/=np.maximum(ar,1e-12)[:,None]
+        e=np.sort(np.concatenate([W[:,[0,1]],W[:,[1,2]],W[:,[2,0]]]),1);fi=np.tile(np.arange(n0),3);o=np.lexsort(e.T);e=e[o];fi=fi[o];same=(e[1:]==e[:-1]).all(1);A_,B_=fi[:-1][same],fi[1:][same];ok=(fn[A_]*fn[B_]).sum(1)>math.cos(math.radians(ANG));A_,B_=A_[ok],B_[ok]
+        g=np.arange(n0)
+        while True:
+            h=g.copy();m=np.minimum(g[A_],g[B_]);np.minimum.at(h,A_,m);np.minimum.at(h,B_,m);h=h[h]
+            if (h==g).all(): break
+            g=h
+        area=np.bincount(g,ar/2,minlength=n0);ct=q2[F2].mean(1);wd=np.zeros(n0) # skin = big regions; narrow strips are edges
+        pe=np.linalg.norm(q2[F2]-np.roll(q2[F2],1,1),axis=2).sum(1);el=np.bincount(g,pe,minlength=n0)
+        lo_=np.full((n0,3),9.);hi_=-lo_;np.minimum.at(lo_,g,ct);np.maximum.at(hi_,g,ct);dg=np.linalg.norm(hi_-lo_,axis=1)
+        skin=(area>4e-4)&(area/np.maximum(dg,1e-6)>.012);sk_=skin[g];op=openness(q2[F2]) if not s.endswith('glass') else np.ones(n0);seen=(np.bincount(g,(ar/2)*(op>.2),minlength=n0)/np.maximum(area,1e-12)>.12)[g];seen|=~sk_&(op>.2)
+        parts=[F2[sk_&seen],F2[~sk_&seen],F2[~seen]] if paint else [F2[sk_],F2[~sk_],F2[:0]]
+    LP=[[] for _ in range(4)];LN=[[] for _ in range(4)]
+    pi_n=0;SE=[]
+    for pi,Fp in enumerate(parts):
+        if len(Fp)==0: continue
+        u_,iv_=np.unique(Fp,return_inverse=True);qp,Fq=q2[u_],iv_.reshape(-1,3);np0=len(Fq)
+        v,tv,cn=corners(mesh(qp,Fq),40);sT=v[tv].reshape(-1,3,3);sN=cn.reshape(-1,3,3);sF=np.cross(sT[:,1]-sT[:,0],sT[:,2]-sT[:,0]);sF/=np.maximum(np.linalg.norm(sF,axis=1,keepdims=True),1e-12)
+        bv=BVHTree.FromPolygons(sT.reshape(-1,3).tolist(),np.arange(len(sT)*3).reshape(-1,3).tolist());ob=bpy.data.objects.new(s,mesh(qp,Fq));bpy.context.scene.collection.objects.link(ob)
+        THs=TH if part_ or not (s.endswith(('glass','red')) or s in('tailL|chrome','tailR|chrome')) else 1.;TOLs=(TOL if part_ else .994 if s.endswith(('glass','red')) or s in('tailL|chrome','tailR|chrome') else .985 if s.endswith(('chrome','gold')) else .95)
+        for l,r in enumerate((1,.14,.05,.018)):
+            r*=min(1,T.get(s,n0)*FIT.get(s,1)/n0)
+            if len(parts)>1 and l<2: # little-seen structure stays coarse; the visible skin gets the saving
+                n_=[len(x) for x in parts];re_=min(1,r*(ES if paint else 1));ri=min(1,r*IN);r=(max(.01,min(1,(r*n0-re_*n_[1]-ri*n_[2])/max(1,n_[0]))),re_,ri)[pi]
+                if pi==1 and (n_[0]==0 or (min(1,FIT.get(s,1)*T.get(s,n0)/n0)*n0-re_*n_[1]-ri*n_[2])>n_[0]): r=min(1,r*2)
+            md=ob.modifiers.new('d','DECIMATE');md.ratio=max(r,1/np0)
+            m2=bpy.data.meshes.new_from_object(ob.evaluated_get(bpy.context.evaluated_depsgraph_get()));ob.modifiers.clear()
+            if len(m2.polygons)==0: continue
+            v,tv,cn=corners(m2,50);P=v[tv].reshape(-1,3,3);fn=np.cross(P[:,1]-P[:,0],P[:,2]-P[:,0]);ar=np.linalg.norm(fn,axis=1);fn=np.repeat(fn/np.maximum(ar,1e-12)[:,None],3,0)
+            N=cn.copy();by={};ce=np.repeat(P.mean(1),3,0);tl=(TOLs,.965 if not paint else min(TOLs,.94),.94,.9)[l]
+            for i in range(len(tv)):
+                x=x0=v[tv[i]];n=None
+                if THs<1:
+                    n1_=bv.find_nearest(x0);c1=bv.find_nearest_range(x0,n1_[3]+.0008) or [n1_];b1=max(c1,key=lambda t:float(sF[t[2]]@fn[i])-60*(t[3]-n1_[3]));m1=blend(sT[b1[2]],sN[b1[2]],np.array(b1[0]))
+                    if m1@fn[i]>(.9 if part_ else 2): n=m1
+                if n is None:
+                    dv=ce[i]-x;dl=np.linalg.norm(dv);x=x+dv/max(dl,1e-9)*min(.5*dl,max(.0012,min(.006,.12*dl)));n0_=bv.find_nearest(x);c=bv.find_nearest_range(x,n0_[3]+.0025) or [n0_];b=max(c,key=lambda t:float(sF[t[2]]@fn[i])-60*(t[3]-n0_[3]));n=blend(sT[b[2]],sN[b[2]],np.array(b[0]))
+                    if THs<1 and m1@n>THs: n=m1
+                if n@fn[i]<.35: n=cn[i]
+                bl=by.setdefault(tv[i],[]);w=max(bl,key=lambda q:q@n) if bl else None # share with the closest match only
+                if w is not None and w@n>tl: n=w
+                else: bl.append(n)
+                N[i]=n
+            if s=='body|plastic': # keep the black window frames just under the paint
+                c_=P.reshape(-1,3);w_=c_-np.column_stack([np.zeros(len(c_)),np.full(len(c_),.55),np.clip(c_[:,2],-1.6,1.5)]);P=(c_-.0012*w_/np.maximum(np.linalg.norm(w_,axis=1),1e-9)[:,None]).reshape(-1,3,3)
+            LP[l].append(P);LN[l].append(N.reshape(-1,3,3));SE=(SE if l or pi_n else [])+([np.full(len(P),pi!=2)] if l==0 else []);pi_n=1
+    for l in range(4):
+        P,N=np.concatenate(LP[l]),np.concatenate(LN[l])
+        if s=='bumperF|chrome': P=P+N*.0012 # sit just proud of the black frame behind it
+        if paint and l==0: D[f'{s}|seen']=np.concatenate(SE)
+        if paint and l<2: D[f'{s}|{l}|g']=gap(P,N)
+        D[f'{s}|{l}|p']=P;D[f'{s}|{l}|n']=N;tot[l]+=len(P);row.append(len(P));NV.append(len(np.unique(np.column_stack([np.round(P.reshape(-1,3)*20000),np.round(N.reshape(-1,3)*60)]).astype(int),axis=0)))
+    print('SLOT',s,n0,[len(x) for x in parts],row,'points',NV)
+print('TOTAL',tot);np.savez(out+'/'+npz,**D)

@@ -1,0 +1,4 @@
+# mk28.sh : assemble the parts and build the car file; prints room left per file
+S=/c/caprice-work; cd $S/scripts; B="/c/Program Files/Blender Foundation/Blender 4.5/blender.exe"; D="C:/caprice-work"
+timeout 60 "$B" -b --factory-startup -P fin28.py -- "$D" p28b slots28 < /dev/null 2>&1 | grep -E "points|Error|line [0-9]"
+O="D:/SteamLibrary/steamapps/common/ForzaHorizon6/media/Cars/HOL_HSVGTS_14.zip"; rm -f $S/build/caprice28.zip; timeout 70 "$B" -b --factory-startup -P build28.py -- "$D/scripts" "$D/hsv" "$D/out" "$O" "$D/build/caprice28.zip" all slots28.npz < /dev/null > "$S/out/b28.txt" 2>&1; grep -E "Error|line [0-9]|DOES NOT|zip test|TOO BIG|light sources" $S/out/b28.txt | cut -c1-260; grep -E "size .*\.modelbin" $S/out/b28.txt | awk '{f=$6-$4; if(f<0||f>6000) print $2,"free",f}' | sort | uniq | grep -E "body_a|bumperR_a|grille_a|fenders_a|headlight._a|taillight._a|doorhandlel._a|hood_a|skirtl_a|glassLTL"

@@ -1,0 +1,226 @@
+import sys,struct,os,zipfile,numpy as np
+a=sys.argv[sys.argv.index('--')+1:];sys.path.insert(0,a[0]);from fz import *;from carzip import rebuild
+from mathutils.kdtree import KDTree
+root,out,src,dst=a[1:5];E='Scene/Exterior/';X='Scene/_library/scene/HOL_HSVGTS_Alt_001/Scene/exterior/';I1='Scene/_library/scene/HOL_HSVGTS_Alt_001/Scene/interior/interiorwindows/'
+Z=np.load(out+'/slots.npz')
+# file -> ({(bone, material name): [slot|kind]}, materials left as they are)
+H={E+'Platform/body_a':({(1,'carPaint'):['body|paint'],(1,'plastic_mgl'):['body|plastic'],(1,'Chrome'):['body|chrome']},['frame','undercarriage']),
+ E+'BumperR/bumperR_a':({(1,'carPaint'):['bumperR|paint']},['frame','undercarriage']),
+ E+'Trunk/trunk_a':({(46,'carPaint'):['trunk|paint'],(46,'chrome|trunkbadge_a'):['trunk|chrome'],(46,'frame|trunkbadge_a'):['trunk|plastic']},[]),
+ X+'bumperf/bumperf_a':({(1,'carPaint'):['bumperF|paint'],(1,'plastic_mgl'):['bumperF|plastic','bumperF|chrome']},[]),
+ X+'fenders/fenders_a':({},['backfacinggeo','undercarriage']),
+ X+'hood/hood_a':({(27,'carPaint'):['hood|paint']},[]),
+ X+'doors/doorhandlelf_a':({(b,m+'|doorlf_a'):[f'door{s}|{k}'] for b,s in((15,'L'),(17,'R')) for m,k in(('carpaint','paint'),('chrome','chrome'),('blkplastic_mgl','plastic'))},[]),
+ X+'windows/glassf_a':({(1,'GLASS'):['glassF|glass']},[]),X+'windows/glasslf':({(15,'gls_window'):['glassDL|glass']},[]),X+'windows/glassrf':({(17,'gls_window'):['glassDR|glass']},[]),
+ X+'windows/glasslm_a':({(1,'gls_window'):['glassQL|glass']},[]),X+'windows/glassrm_a':({(1,'gls_window'):['glassQR|glass']},[]),E+'Windows/glassr_a':({(1,'gls_window'):['glassR|glass']},[])}
+for s in 'LR':
+    l=s.lower();H[X+f'primarylights/headlight{l}_a']=({(1,'chrome'):[f'head{s}|chrome'],(1,'lights_smooth_CH1_custom_head'):[f'head{s}|lamp']},[])
+    H[X+f'primarylights/glass{l}hl_a']=({(1,'gls_clear'):[f'headglass{s}|glass']},[])
+    H[E+f'SecondaryLights/taillight{s}_a']=({(1,'chrome'):[f'tail{s}|chrome'],(1,'gls_colored'):[f'tail{s}|red'],(1,'lights_smooth_CH1_custom_headbr'):[f'tail{s}|lamp']},[])
+    for f in(X+f'doors/wingmirror{l}_a',X+f'primarylights/foglight{l}_a',X+f'primarylights/foglight{l}bulbs_a',X+f'primarylights/headlight{l}bulbs_a',X+f'primarylights/glass{l}fl_a',E+f'SecondaryLights/glass{s}TL_a',E+f'SecondaryLights/taillight{s}Bulbs_a',I1+f'glass{l}fint',I1+f'glass{l}mint_a'): H[f]=({},[])
+for f in(E+'Trunk/wing_a',E+'BumperR/bumperRSideMarkers_a',E+'BumperR/glassBumperRSideMarkers_a',E+'Chassis/exhaust_a',E+'SecondaryLights/glassCTL_a',E+'SecondaryLights/taillightC_a',E+'SecondaryLights/taillightCBulbs_a',E+'SecondaryLights/taillightCHMSL_a',E+'Windows/glassT_a',
+ X+'bumperf/grille_a',X+'fenders/fenderssidemarkers_a',X+'fenders/glassfenderssidemarkers_a',X+'sideskirts/skirtl_a',X+'doors/doorhandlelr_a',I1+'glassfint_a',I1+'glassrint_a','Scene/Interior/interiorwindows/glassTInt_a'): H[f]=({},[])
+norm=lambda v:v/np.maximum(np.linalg.norm(v,axis=-1,keepdims=True),1e-9)
+# reference data from the HSV paint: livery projection per chart, and damage offsets
+RP,RN,RC,RM,AF=[],[],[],[],[]
+for f in H:
+    M=Model(f'{root}/{f}.modelbin')
+    for m in M.meshes:
+        if m.mat<0 or not m.lod&2 or 'paint' not in M.mats[m.mat][0].lower(): continue
+        g=M.geo(m);T=np.frombuffer(m.tail[16:-32],'<f4').reshape(5,4);uv=g['uv'][:,3]*T[3][[1,3]]+T[3][[0,2]];n=len(uv)
+        p=np.arange(n);t=g['tri']
+        while True:
+            q=p.copy();k=p[t].min(1)
+            for j in range(3): np.minimum.at(q,t[:,j],k)
+            q=q[q]
+            if (q==p).all(): break
+            p=q
+        mb=M.mb[m.mbuf][g['u']-g['u'].min()+0] if False else None
+        row=g['u']+(m.vbs[0][3]//8)-(m.vbs[0][3]//8);mb=M.mb[m.mbuf][row] if m.mbuf>=0 else np.zeros((n,8),'<f2')
+        for c in np.unique(p):
+            s=p==c
+            if s.sum()<40: continue
+            A=np.column_stack([g['pos'][s],np.ones(s.sum())]);co,_,rk,_=np.linalg.lstsq(A,uv[s],rcond=None);er=np.abs(A@co-uv[s]).max()
+            if er<.004: RP.append(g['pos'][s]);RN.append(g['n'][s]);RM.append(mb[s]);RC.append(np.full(s.sum(),len(AF)));AF.append(co)
+RP,RN,RC,RM=map(np.concatenate,(RP,RN,RC,RM));AF=np.array(AF);print('livery charts',len(AF),'ref verts',len(RP))
+kd=KDTree(len(RP))
+for i,p in enumerate(RP): kd.insert(p,i)
+kd.balance()
+def near(p,n,k=12):
+    r=np.zeros(len(p),int)
+    for i in range(len(p)):
+        c=[(d+(0 if RN[j]@n[i]>.6 else .5),j) for _,j,d in kd.find_n(p[i],k)];r[i]=min(c)[1]
+    return r
+q10=lambda t,w:(np.clip(np.round((t*.5+.5)*1023),0,1023).astype(np.uint32)*np.array([1,1<<10,1<<20],np.uint32)).sum(1).astype(np.uint32)|np.uint32(w<<30)
+def verts(names,lod):
+    P=[];N=[]
+    for s in names:
+        P.append(Z[f'{s}|{lod}|p']);N.append(Z[f'{s}|{lod}|n'])
+    P,N=np.concatenate(P),norm(np.concatenate(N));fn=np.cross(P[:,1]-P[:,0],P[:,2]-P[:,0]);ok=np.linalg.norm(fn,axis=1)>1e-10;P,N,fn=P[ok],N[ok],norm(fn[ok])
+    fl=(fn*N.mean(1)).sum(1)<0;P[fl]=P[fl][:,::-1];N[fl]=N[fl][:,::-1]
+    paint=names[0].endswith('paint');ch=np.zeros(len(P),int)
+    if paint: ch=RC[near(P.mean(1),norm(N.mean(1)))]
+    key=np.column_stack([np.round(P.reshape(-1,3)*20000),np.round(N.reshape(-1,3)*60),np.repeat(ch,3)]).astype(int)
+    _,i,inv=np.unique(key,axis=0,return_index=True,return_inverse=True);p,n,c=P.reshape(-1,3)[i],N.reshape(-1,3)[i],np.repeat(ch,3)[i]
+    ax=np.abs(n).argmax(1);bx=np.where((ax==0)[:,None],p[:,[2,1]],np.where((ax==1)[:,None],p[:,[0,2]],p[:,[0,1]]))
+    l=np.einsum('ni,nij->nj',np.column_stack([p,np.ones(len(p))]),AF[c]) if paint else bx*.1
+    t=norm(np.cross(np.where((ax==1)[:,None],[[0,0,1.]],[[0,1.,0]]),n))
+    return dict(p=p,n=n,uv=np.stack([bx*2,bx*2,None if False else bx*0,l,bx*2],1),t=t,tri=inv.reshape(-1,3),d=RM[near(p,n,4)] if paint and lod==0 else np.zeros((len(p),8),'<f2'))
+
+LV={'S':0,0:0,1:1,2:2,3:2,4:3,5:3}
+SH=1<<32
+class G: pass
+def load(path):
+    M=Model(path);M.g=[]
+    M.own=np.full(len(M.vb[0]),-1) if 0 in M.vb else None
+    for m in M.meshes:
+        D=m.vbs[0][3]//8;assert m.base+D==0 and all(v[3]==0 for v in m.vbs[1:]),(path,m.name,m.base,D)
+        g=G();g.m=m;g.I=M.ib[m.start:m.start+m.count].copy();g.L=m.list.astype(np.int64).copy();g.refs=m.refs;g.sc=m.scale[:3].copy();g.tr=m.trans[:3].copy();g.uvT=None;g.D=D;g.mod=False;M.g.append(g)
+        if len(m.vbs)>1: M.own[g.I]=m.vbs[1][0]
+    # VB0 is the other vertex buffers laid end to end
+    M.D={};M.mbof={}
+    for g in M.g:
+        if len(g.m.vbs)>1:
+            k=g.m.vbs[1][0];assert M.D.setdefault(k,g.D)==g.D
+            if g.m.mbuf>=0: assert M.mbof.setdefault(k,g.m.mbuf)==g.m.mbuf
+    o=0
+    for k in sorted(M.D,key=lambda k:M.D[k]): assert M.D[k]==o,(path,M.D);M.own[o:o+len(M.vb[k])]=k;o+=len(M.vb[k])
+    assert o==len(M.vb[0]);M.P={k:[M.vb[0][M.D[k]:M.D[k]+len(M.vb[k])]] for k in M.D};M.Q={k:[M.vb[k]] for k in M.D};M.R={k:[M.mb[M.mbof[k]]] for k in M.mbof}
+    M.n={k:len(M.vb[k]) for k in M.D}
+    for g in M.g: # switch to (group, local row)
+        enc=lambda x:M.own[x].astype(np.int64)*SH+x-np.array([M.D.get(int(q),0) for q in M.own[x]],np.int64).reshape(-1)
+        g.k=next(k for k in M.D if M.D[k]==g.D);assert len(g.m.vbs)==1 or (M.own[g.I]==g.k).all();g.I=enc(g.I);g.L=g.L+g.k*SH
+    return M
+def first(I): return I[np.sort(np.unique(I,return_index=True)[1])]
+def setlist(g):
+    if g.refs:
+        r=first(g.I);g.refs=len(r)
+        if g.L.size: g.L=np.concatenate([r,r])
+def hide(M,g):
+    g.I=g.I[:3];setlist(g);g.sc=np.full(3,5e-4);g.tr=np.array([0,.45,0])-(M.W[g.m.bone][3,:3] if g.m.bone>=0 else 0);g.mod=True
+def patch(M,f,spec,keep):
+    name={i:n for i,(n,_) in M.mats.items()};box={};done={};shadow={};stat=0;cache={}
+    for (bone,mn),sl in spec.items():
+        o=M.W[bone][3,:3];p=np.concatenate([Z[f'{s}|0|p'].reshape(-1,3) for s in sl])-o;lo,hi=box.get(bone,(p.min(0),p.max(0)));box[bone]=(np.minimum(lo,p.min(0)),np.maximum(hi,p.max(0)))
+    for g in M.g:
+        m=g.m;L='S' if m.lod&3 else min(m.l1,5);nm=name.get(m.mat);sl=spec.get((m.bone,nm))
+        if nm in keep: continue
+        if m.mat>=0 and sl and (m.bone,nm,L) not in done:
+            ck=(m.bone,nm,LV[L],g.k)
+            if ck in cache: # same detail level already written: share its vertices
+                c=cache[ck];g.I=c.I.copy();g.L=c.L.copy() if g.L.size else g.L;g.refs=c.refs if g.refs else 0;g.sc,g.tr,g.uvT=c.sc,c.tr,c.uvT;g.mod=g.new=True;done[m.bone,nm,L]=1;shadow.setdefault((m.bone,L),[]).append(g);continue
+            cache[ck]=g
+            v=verts(sl,LV[L]);n=len(v['p']);lo,hi=box[m.bone];g.sc=(hi-lo)/2+1e-4;g.tr=(hi+lo)/2;o=M.W[m.bone][3,:3];k=g.k;src=M.geo(m);st=M.vb[k].shape[1];Rk=M.n[k]
+            M.P[k].append(np.round(np.column_stack([(v['p']-o-g.tr)/g.sc,v['n'][:,0]])*32767).clip(-32767,32767).astype('<i2').view(np.uint8).reshape(n,8))
+            T=np.zeros((5,4));u=np.zeros((n,5,2),'<u2');s0=np.frombuffer(m.tail[16:-32],'<f4').reshape(5,4);w=src['pos'][:,1]+.5*src['n'][:,1];ao=src['uv'][w.argmax(),2]
+            for j in range(5):
+                if j==2: T[j]=s0[j];u[:,j]=np.round(ao*65535);continue
+                a0,a1=v['uv'][:,j].min(0),v['uv'][:,j].max(0);r=np.maximum(a1-a0,1e-5);T[j]=[a0[0],r[0],a0[1],r[1]];u[:,j]=np.round((v['uv'][:,j]-a0)/r*65535)
+            tg=q10(v['t'],3).astype('<u4').view(np.uint8).reshape(n,4);el,ls=M.lay[m.unk];assert ls==st;row=np.zeros((n,st),np.uint8)
+            for sem,ix,oo,fm in el:
+                row[:,oo:oo+4]={'NORMAL':lambda:np.round(v['n'][:,1:]*32767).astype('<i2').view(np.uint8).reshape(n,4),'TEXCOORD':lambda:np.ascontiguousarray(u[:,ix]).view(np.uint8).reshape(n,4),'TANGENT':lambda:tg,'COLOR':lambda:np.median(src['col'],axis=0).astype(np.uint8)}[sem]()
+            M.Q[k].append(row)
+            if k in M.R: M.R[k].append(v['d'].astype('<f2'))
+            M.n[k]+=n;g.I=v['tri'].reshape(-1).astype(np.int64)+Rk+k*SH;setlist(g);g.uvT=T;g.mod=True;g.new=True;done[m.bone,nm,L]=1;stat+=len(v['tri'])*(L=='S');shadow.setdefault((m.bone,L),[]).append(g)
+        elif m.mat<0 and [c for c in shadow.get((m.bone,L),[]) if c.k==g.k]:
+            c=[c for c in shadow[m.bone,L] if c.k==g.k][0];shadow[m.bone,L].remove(c);g.I=c.I.copy();g.sc,g.tr=c.sc,c.tr;g.mod=g.new=True
+        else: hide(M,g)
+    miss=[k for k in spec if (*k,'S') not in done]
+    if stat or miss: print(f.split('/')[-1],'tris',stat,'MISSING' if miss else '',miss or '')
+    M.box=box if spec else None
+def emit(M):
+    keep={k:np.zeros(M.n[k],bool) for k in M.D}
+    for g in M.g:
+        for a in(g.I,g.L):
+            for k in np.unique(a//SH): keep[int(k)][a[a//SH==k]%SH]=True
+    ks=sorted(M.D,key=lambda k:M.D[k]);mp={};D={};o=0
+    for k in ks: mp[k]=np.cumsum(keep[k])-1;D[k]=o;o+=int(keep[k].sum())
+    assert o<65000,o
+    buf={('VerB',0):np.concatenate([np.concatenate(M.P[k])[keep[k]] for k in ks])}
+    for k in ks:
+        buf['VerB',k]=np.concatenate(M.Q[k])[keep[k]]
+        if k in M.R: buf['MBuf',M.mbof[k]]=np.concatenate([np.ascontiguousarray(x) for x in M.R[k]])[keep[k]]
+    ib=[];s=0;mb=[]
+    for g in M.g:
+        m=g.m;I,L=[np.zeros(len(a),np.int64) for a in(g.I,g.L)]
+        for a,q in((g.I,I),(g.L,L)):
+            for k in np.unique(a//SH): w=a//SH==k;q[w]=mp[int(k)][a[w]%SH]+D[int(k)]
+        L=L-D[g.k] if len(L) else L
+        ib.append(I.astype('<u4'))
+        x=m.head+struct.pack('<IiIIfII',s,-D[g.k],len(I),len(I)//3,m.acmr,g.refs,len(L))+L.astype('<u4').tobytes()+struct.pack('<II',m.unk,len(m.vbs))
+        for j,v in enumerate(m.vbs): x+=struct.pack('<5I',v[0],v[1],v[2],D[g.k]*8 if j==0 else 0,0)
+        t=bytearray(m.tail)
+        if g.uvT is not None: t[16:-32]=g.uvT.astype('<f4').tobytes()
+        t[-32:-20]=g.sc.astype('<f4').tobytes();t[-16:-4]=g.tr.astype('<f4').tobytes();mb.append(x+bytes(t));s+=len(I)
+    ib=np.concatenate(ib);buf['IndB',0]=ib.reshape(-1,1);d=M.d;hs=struct.unpack_from('<I',d,8)[0];o=bytearray(d[:hs]);mi=0
+    for i,b in enumerate(M.B):
+        x=d[b[4]:b[4]+b[5]];e=20+i*24;mc=b_mc=struct.unpack_from('<H',o,e+6)[0];mo=struct.unpack_from('<I',o,e+8)[0];bb=None
+        if b[0]=='Mesh':
+            g=M.g[mi];x=mb[mi];mi+=1
+            if g.mod: bb=np.concatenate([g.tr-g.sc,g.tr+g.sc])
+        elif b[0] in('VerB','IndB','MBuf'):
+            a=buf[b[0],struct.unpack('<i',b[3]['Id  '])[0]];x=struct.pack('<II',len(a),a.nbytes)+x[8:16]+a.tobytes()
+        elif b[0]=='Modl' and getattr(M,'box',None): bb=np.concatenate([np.min([M.W[k][3,:3]+v[0] for k,v in M.box.items()],0),np.max([M.W[k][3,:3]+v[1] for k,v in M.box.items()],0)])
+        while len(o)%4: o.append(0)
+        struct.pack_into('<3I',o,e+12,len(o),len(x),len(x));o+=x
+        if bb is not None:
+            for k in range(mc):
+                p=mo+k*8
+                if o[p:p+4][::-1]==b'BBox': struct.pack_into('<6f',o,p+struct.unpack_from('<H',o,p+6)[0],*bb)
+    while len(o)%4: o.append(0)
+    struct.pack_into('<I',o,12,len(o));return bytes(o)
+# --- trim HSV leftovers that stick out through the Caprice skin ---
+from mathutils.bvhtree import BVHTree
+from mathutils import Vector
+sk=np.concatenate([Z[k].reshape(-1,3) for k in Z.files if k.endswith('|0|p') and k.split('|')[1] in('paint','glass')]);sn=np.concatenate([Z[k[:-1]+'n'].mean(1) for k in Z.files if k.endswith('|0|p') and k.split('|')[1] in('paint','glass')])
+bv=BVHTree.FromPolygons(sk.tolist(),np.arange(len(sk)).reshape(-1,3).tolist())
+def outw(x): return (x-Vector((0,.55,max(-1.6,min(1.5,x.z))))).normalized()
+_c=sk.reshape(-1,3,3).mean(1);_k=[]
+for i,x in enumerate(_c):
+    x=Vector(x);w=outw(x)
+    if w.dot(Vector(sn[i]))>.05 and bv.ray_cast(x+w*.004,w,3)[0] is None: _k.append(i)
+sk2=sk.reshape(-1,3,3)[_k];sn2=sn[_k];bo=BVHTree.FromPolygons(sk2.reshape(-1,3).tolist(),np.arange(len(sk2)*3).reshape(-1,3).tolist());print('trim skin',len(_k),'of',len(_c))
+def outside(p):
+    r=np.zeros(len(p),bool)
+    for i,x in enumerate(p):
+        if x[1]<.1 and abs(x[0])<.8: continue
+        x=Vector(x);q,_,j,dist=bo.find_nearest(x,.15)
+        if q is None: continue
+        n=Vector(sn2[j]).normalized()
+        w=(x-Vector((0,.55,max(-1.6,min(1.5,x.z))))).normalized()
+        if (x-q).dot(n)>THR and bv.ray_cast(x+w*.004,w,3)[0] is None: r[i]=True
+    return r
+hit=bv.ray_cast(Vector((0,.44,-4)),Vector((0,0,1)))[0];dz=(hit.z-.002)-(-2.54);print('plate surface z',round(hit.z,3),'shift',round(dz,3))
+R={};zz=zipfile.ZipFile(src);tk=0;same=0;big=(0,)
+t=out+'/t.modelbin'
+for rel in zz.namelist():
+    f=rel[:-9];inH=f in H
+    if not rel.endswith('.modelbin') or (not inH and any(w in rel for w in('/Wheels/','/Brakes/','Undercarriage/','_race','ProxyLOD','skeleton','wipers'))): continue
+    raw=zz.read(rel);open(t,'wb').write(raw);M=load(t)
+    if not M.g: continue
+    e0=emit(M);same+=1
+    N=Model.__new__(Model);open(t,'wb').write(e0);N.__init__(t)
+    for x,y in zip(M.meshes,N.meshes): # an unedited rewrite must decode to the same geometry
+        p,q=M.geo(x),N.geo(y);assert np.array_equal(p['pos'][p['tri']],q['pos'][q['tri']]),(rel,x.name)
+    R[rel]=e0;continue
+    if inH: patch(M,f,*H[f])
+    k=0
+    if '/plate/' in rel:
+        for g in M.g: g.tr[2]+=dz;g.mod=True
+    elif not inH or H[f][1]:
+        THR=.004 if f.endswith('fenders_a') else -.002
+        for g in M.g:
+            if g.mod: continue
+            q=M.geo(g.m);o=outside(q['pos'])[q['tri']].any(1)
+            if not o.any(): continue
+            k+=int(o.sum());g.mod_t=True;I=g.I.reshape(-1,3)[~o].reshape(-1)
+            if len(I)==0: hide(M,g);continue
+            g.I=I
+            if g.refs:
+                a,c=g.L[:g.refs],g.L[g.refs:]
+                if len(c)==len(a) and len(a): at=dict(zip(c.tolist(),a.tolist()));n=first(I);g.L=np.concatenate([np.array([at[q] for q in n.tolist()],np.int64),n]);g.refs=len(n)
+                else: setlist(g)
+    tk+=k
+    if inH or k or '/plate/' in rel: R[rel]=emit(M);big=max(big,(sum(len(x) for x in [np.zeros(1)])and struct.unpack_from('<I',R[rel],next(b[4] for b in blobs(R[rel]) if b[0]=='VerB'))[0],f.split('/')[-1]))
+os.remove(t);print('unedited rewrite ok for',same,'files; trimmed',tk,'; largest vertex buffer',big)
+print(rebuild(src,dst,R));z=zipfile.ZipFile(dst);print('zip test',z.testzip(),'MB',round(os.path.getsize(dst)/1e6,1),'files changed',len(R))

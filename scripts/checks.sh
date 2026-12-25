@@ -1,0 +1,6 @@
+# checks.sh zip tag : every file check, Blender one retried because it can crash at random
+S="C:/caprice-work"; B="/c/Program Files/Blender Foundation/Blender 4.5/blender.exe"; P="/c/Program Files/Blender Foundation/Blender 4.5/4.5/python/bin/python.exe"; O="D:/SteamLibrary/steamapps/common/ForzaHorizon6/media/Cars/HOL_HSVGTS_14.zip"; N=$1; t=$2; cd "$S/scripts"; mkdir -p "$S/x$t"
+( "$P" -I rules.py "$S/scripts" "$O" "$N" "$S/tmp_rules$t" > "$S/out/k1$t" 2>&1; echo "exit $?" >> "$S/out/k1$t" ) & ( "$P" -I ziplayout.py "$O" "$N" > "$S/out/k2$t" 2>&1; echo "exit $?" >> "$S/out/k2$t" ) &
+( "$P" -I -c "import zipfile,sys;zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$N" "$S/x$t"; "$P" -I ranges.py "$S/scripts" "$S/x$t" > "$S/out/k3$t" 2>&1; echo "exit $?" >> "$S/out/k3$t" ) &
+( for n in 1 2 3; do timeout 80 "$B" -b --factory-startup -P check6.py -- "$S/scripts" "$N" "$S/out" chk$t > "$S/out/k4$t" 2>&1; c=$?; [ $c -eq 0 ] && break; done; echo "exit $c try $n" >> "$S/out/k4$t" ) & wait
+grep -E "RULE BREAKS|exit|, False\)" "$S/out/k1$t"; cut -c1-110 "$S/out/k2$t"; grep -E "tile|scale same|exit|Error" "$S/out/k3$t" | cut -c1-120; grep -E "PROBLEM|exit" "$S/out/k4$t"; sha256sum "$O" | cut -c1-16

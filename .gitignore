@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# never add complete game files
+*.zip
+*.modelbin
+*.swatchbin
